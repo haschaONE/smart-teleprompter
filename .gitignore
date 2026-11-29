@@ -408,3 +408,6 @@ dist-android/
 android/keystore.properties
 android/*.jks
 android/app/src/main/assets/vosk-model-en/
+
+# Claude local notes
+CLAUDE.local.md

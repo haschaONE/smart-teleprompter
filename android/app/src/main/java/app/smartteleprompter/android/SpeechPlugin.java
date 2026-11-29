@@ -319,13 +319,13 @@ public class SpeechPlugin extends Plugin {
 
         @Override
         public void onPartial(String text) {
-            Log.d(TAG, "partial: " + text);
+            if (Log.isLoggable(TAG, Log.DEBUG)) Log.d(TAG, "partial: " + text);
             if (usingVosk && listening) emitText(session, text, false);
         }
 
         @Override
         public void onFinal(String text) {
-            Log.d(TAG, "final: " + text);
+            if (Log.isLoggable(TAG, Log.DEBUG)) Log.d(TAG, "final: " + text);
             // Also sent while paused: lets the JS side close the utterance.
             if (usingVosk) emitText(session, text, true);
         }
