@@ -401,3 +401,10 @@ Thumbs.db
 
 # Project specific ignores
 # Add any project-specific files or directories here
+
+# Android (Capacitor)
+!capacitor.config.json
+dist-android/
+android/keystore.properties
+android/*.jks
+android/app/src/main/assets/vosk-model-en/

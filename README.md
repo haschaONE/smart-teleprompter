@@ -267,3 +267,26 @@ See [CHANGELOG.md](CHANGELOG.md) for version history and updates.
 **Made with ❤️ for content creators worldwide**
 
 _If you find this project helpful, please give it a ⭐ on GitHub!_
+
+## 🤖 Android App (APK)
+
+The `android/` folder wraps the web app with [Capacitor](https://capacitorjs.com)
+so it can be installed as a native Android app. Android's WebView has no Web
+Speech API, so voice tracking uses the native Android `SpeechRecognizer`
+through a small bridge (`android/app/src/main/java/.../SpeechPlugin.java` +
+`src/native/speechRecognitionShim.js`). For English it uses an offline Vosk
+model bundled in the APK (`VoskEngine.java`): the microphone stays open, words
+stream in continuously, and recognition is limited to the script's words.
+Other languages fall back to Android's built-in recognizer. External USB or
+wired microphones are preferred automatically. The app also keeps the screen
+awake and runs full screen.
+
+Requirements: Node 22, JDK 21, Android SDK (platform 36).
+
+```bash
+npm run build:android                    # model download + web build -> android/
+cd android && ./gradlew assembleRelease  # APK: android/app/build/outputs/apk/release/
+```
+
+Release signing reads `android/keystore.properties` + `android/release.jks`
+(not committed). Without them, build a debug APK with `./gradlew assembleDebug`.

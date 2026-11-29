@@ -1,4 +1,12 @@
 import { useState, useEffect, useLayoutEffect, useRef, memo } from "react";
+import { Capacitor } from "@capacitor/core";
+import {
+  recordingSupported,
+  startRecording,
+  stopRecording,
+  onRecordingStopped,
+} from "./native/recorder";
+import MicPicker from "./native/MicPicker";
 
 // Inline SVG icons (Heroicons v2.1.1 outline, MIT). Inlined instead of
 // loading from unpkg.com so the UI has zero external requests, renders
@@ -302,6 +310,12 @@ Happy recording!`);
   const [highlightColor, setHighlightColor] = useState("#ffeb3b");
 
   const [isListening, setIsListening] = useState(false);
+  // Audio takes (Android app only): recorded from the same mic stream.
+  const [isRecording, setIsRecording] = useState(false);
+  const [recordingBusy, setRecordingBusy] = useState(false);
+  const [recordingStartedAt, setRecordingStartedAt] = useState(0);
+  const [recordingElapsed, setRecordingElapsed] = useState(0);
+  const [recordingNotice, setRecordingNotice] = useState("");
   const [showSettings, setShowSettings] = useState(false);
   const [currentWordIndex, setCurrentWordIndex] = useState(-1);
   const [isPlaying, setIsPlaying] = useState(false);
@@ -469,6 +483,9 @@ Happy recording!`);
           ? navigator.language
           : "en-US");
       rec.maxAlternatives = 1;
+      // Non-standard (ignored by browsers): lets the Android app focus its
+      // offline recognizer on the words of the script.
+      rec.scriptLines = [wordsRef.current.join(" ")];
     } catch (_) {}
 
     rec.onstart = () => {
@@ -780,6 +797,12 @@ Happy recording!`);
     if (script.language) setLanguage(script.language);
   };
 
+  // The Android app is served from a local origin, so share requests (and the
+  // links handed out) must target the public deployment instead.
+  const SHARE_ORIGIN = Capacitor.isNativePlatform()
+    ? "https://smarttelepromter.com"
+    : window.location.origin;
+
   // --- Share a script via link (Cloudflare Pages Function + KV) ---
   // POST /api/share stores the script server-side for 30 days and returns a
   // short id; the link opens the app on any device with ?share=<id>.
@@ -787,7 +810,7 @@ Happy recording!`);
     if (shareBusyId) return;
     setShareBusyId(script.id);
     try {
-      const res = await fetch("/api/share", {
+      const res = await fetch(`${SHARE_ORIGIN}/api/share`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -805,7 +828,7 @@ Happy recording!`);
         return;
       }
       const data = await res.json();
-      const url = `${window.location.origin}/app.html?share=${data.id}`;
+      const url = `${SHARE_ORIGIN}/app.html?share=${data.id}`;
       let copied = false;
       try {
         await navigator.clipboard.writeText(url);
@@ -1433,15 +1456,30 @@ Happy recording!`);
           if (typeof window.__lastMicResultTs === "number")
             lastResultTs = window.__lastMicResultTs;
         } catch (_) {}
-        if (now - lastResultTs > 4000 && recognizingRef.current) {
+        // Each intervention resets the silence timer (also the shared one),
+        // otherwise the watchdog would stop/restart again on every frame.
+        const resetSilenceTimer = () => {
+          lastResultTs = now;
+          try {
+            window.__lastMicResultTs = now;
+          } catch (_) {}
+        };
+        // The Android app streams continuously; stopping there would only
+        // cause needless restarts, so the 4s silence stop is browser-only.
+        if (
+          now - lastResultTs > 4000 &&
+          recognizingRef.current &&
+          !Capacitor.isNativePlatform()
+        ) {
           // if no audio detected for 4s, stop gracefully to release mic
           try {
             recognitionRef.current.stop?.();
           } catch (_) {}
+          resetSilenceTimer();
         } else if (now - lastResultTs > 5000 && !recognizingRef.current) {
           // if stopped due to silence, restart cleanly
           safeRestartRecognition(200);
-          lastResultTs = performance.now();
+          resetSilenceTimer();
         }
       }
       rafId = requestAnimationFrame(tick);
@@ -1528,10 +1566,15 @@ Happy recording!`);
       searchIdx.push(i);
     }
 
-    // Strict 3-gram then 2-gram equality (can jump further)
+    // Strict 3-gram then 2-gram equality (can jump further). An n-gram may
+    // start up to n-1 words before startIndex (words already reached), so
+    // its last word still lands at or after startIndex.
     for (let n = Math.min(3, candidates.length); n >= 2; n--) {
       const seq = candidates.slice(-n);
-      for (const i of searchIdx) {
+      const starts = [];
+      for (let i = Math.max(0, startIndex - (n - 1)); i < startIndex; i++)
+        starts.push(i);
+      for (const i of [...starts, ...searchIdx]) {
         let ok = true;
         for (let k = 0; k < n; k++) {
           const target = normalizedWordsRef.current[i + k];
@@ -1601,7 +1644,13 @@ Happy recording!`);
     const localStart = Math.max(startIndex, ls);
     const seq2 = tokens.slice(-2);
     if (seq2.length === 2) {
-      for (let i = localStart; i <= le - 1; i++) {
+      // The pair may start at the word already reached (it then advances by
+      // one). It must stay within the look-ahead window: otherwise, when the
+      // first word was already matched, a later repeat of the same phrase
+      // elsewhere in the paragraph would make the prompter jump far ahead.
+      const pairFrom = Math.max(ls, localStart - 1);
+      const pairTo = Math.min(le - 1, localStart + Math.max(1, lookaheadWindow));
+      for (let i = pairFrom; i <= pairTo; i++) {
         const a = normalizedWordsRef.current[i];
         const b = normalizedWordsRef.current[i + 1];
         if (a === seq2[0] && b === seq2[1]) {
@@ -1703,6 +1752,71 @@ Happy recording!`);
         console.error("Error starting recognition:", e);
       }
     }
+  };
+
+  const showRecordingNotice = (msg) => {
+    setRecordingNotice(msg);
+    setTimeout(
+      () => setRecordingNotice((cur) => (cur === msg ? "" : cur)),
+      6000
+    );
+  };
+
+  // Starts an audio take together with voice tracking (one mic, one press).
+  // Stopping the take leaves voice tracking as it is, and stopping voice
+  // tracking keeps the take running until it is stopped here.
+  const toggleRecording = async () => {
+    if (recordingBusy) return;
+    setRecordingBusy(true);
+    try {
+      if (!isRecording) {
+        await startRecording();
+        setIsRecording(true);
+        setRecordingStartedAt(Date.now());
+        setRecordingElapsed(0);
+        if (!isListeningRef.current) toggleListening();
+      } else {
+        const res = await stopRecording();
+        setIsRecording(false);
+        showRecordingNotice(`Saved: ${res?.savedTo || "Music/Smart Teleprompter"}`);
+      }
+    } catch (e) {
+      setIsRecording(false);
+      alert(String(e?.message || e || "Recording failed"));
+    } finally {
+      setRecordingBusy(false);
+    }
+  };
+
+  useEffect(() => {
+    if (!isRecording) return;
+    const id = setInterval(
+      () => setRecordingElapsed(Date.now() - recordingStartedAt),
+      500
+    );
+    return () => clearInterval(id);
+  }, [isRecording, recordingStartedAt]);
+
+  // The take ends natively when the app goes to the background or the mic
+  // fails; it is saved either way.
+  useEffect(() => {
+    if (!recordingSupported) return;
+    const handle = onRecordingStopped(({ savedTo, error } = {}) => {
+      setIsRecording(false);
+      showRecordingNotice(
+        savedTo ? `Recording stopped. Saved: ${savedTo}` : error || "Recording stopped"
+      );
+    });
+    return () => {
+      Promise.resolve(handle).then((h) => h?.remove?.());
+    };
+  }, []);
+
+  const formatElapsed = (ms) => {
+    const t = Math.floor(ms / 1000);
+    const m = Math.floor(t / 60);
+    const sec = String(t % 60).padStart(2, "0");
+    return `${m}:${sec}`;
   };
 
   const toggleAutoPlay = () => {
@@ -2368,6 +2482,29 @@ Happy recording!`);
               <Icon name={"microphone"} />
             )}
           </IconButton>
+
+          {recordingSupported && (
+            <IconButton uiOpacity={uiOpacity}
+              onClick={toggleRecording}
+              disabled={recordingBusy}
+              ariaLabel={isRecording ? "Stop audio recording" : "Record audio"}
+              tooltipTitle="Record audio"
+              tooltipDesc="Record your voice from the mic while the prompter follows it"
+              style={{ background: isRecording ? "#b71c1c" : "#0f0f0f" }}
+            >
+              {isRecording ? (
+                <svg width="20" height="20" viewBox="0 0 24 24" aria-hidden="true">
+                  <rect x="7" y="7" width="10" height="10" rx="2" fill="white" />
+                </svg>
+              ) : (
+                <svg width="20" height="20" viewBox="0 0 24 24" aria-hidden="true">
+                  <circle cx="12" cy="12" r="7" fill="#e53935" />
+                </svg>
+              )}
+            </IconButton>
+          )}
+
+          <MicPicker uiOpacity={uiOpacity} />
 
           {/* Language selector toggle */}
           <span ref={languageBtnRef}>
@@ -4353,6 +4490,61 @@ Happy recording!`);
       </div>
 
       {/* iOS Chrome Warning */}
+      {isRecording && (
+        <div
+          role="status"
+          aria-live="polite"
+          style={{
+            position: "fixed",
+            top: "calc(env(safe-area-inset-top, 0px) + 10px)",
+            right: "12px",
+            zIndex: 10000,
+            display: "flex",
+            alignItems: "center",
+            gap: "8px",
+            padding: "6px 12px",
+            borderRadius: "999px",
+            background: "rgba(183, 28, 28, 0.92)",
+            color: "#fff",
+            font: "600 14px/1 system-ui, sans-serif",
+            fontVariantNumeric: "tabular-nums",
+            pointerEvents: "none",
+          }}
+        >
+          <span
+            style={{
+              width: "9px",
+              height: "9px",
+              borderRadius: "50%",
+              background: "#fff",
+            }}
+          />
+          REC {formatElapsed(recordingElapsed)}
+        </div>
+      )}
+      {recordingNotice && (
+        <div
+          role="status"
+          style={{
+            position: "fixed",
+            left: "50%",
+            bottom: "90px",
+            transform: "translateX(-50%)",
+            zIndex: 10000,
+            maxWidth: "88vw",
+            padding: "10px 16px",
+            borderRadius: "12px",
+            background: "rgba(20, 20, 20, 0.95)",
+            color: "#fff",
+            font: "14px/1.4 system-ui, sans-serif",
+            textAlign: "center",
+            boxShadow: "0 6px 24px rgba(0,0,0,0.5)",
+            pointerEvents: "none",
+          }}
+        >
+          {recordingNotice}
+        </div>
+      )}
       {isIOSChrome && (
         <div
           style={{

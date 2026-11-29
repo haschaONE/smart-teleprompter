@@ -1,0 +1,13 @@
+{
+  "appId": "app.smartteleprompter.android",
+  "appName": "Smart Teleprompter",
+  "webDir": "dist-android",
+  "android": {
+    "backgroundColor": "#000000"
+  },
+  "plugins": {
+    "CapacitorHttp": {
+      "enabled": true
+    }
+  }
+}
